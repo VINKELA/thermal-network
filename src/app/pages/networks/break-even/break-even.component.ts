@@ -18,6 +18,7 @@ interface InputGroup { title: string; fields: InputField[]; }
 export class BreakEvenComponent implements OnInit, OnDestroy {
   groups: InputGroup[] = [];
   options: { [key: string]: number } = {};
+  optionDefaults: { [key: string]: number } = {};
   projects: Array<{ id: number; name: string }> = [];
   networks: Array<{ id: number; name: string }> = [];
   projectId: number = null;
@@ -44,6 +45,11 @@ export class BreakEvenComponent implements OnInit, OnDestroy {
   criticalRootIndex = 0;
   criticalZoom = true;
   strategyZoneChart: any = {};
+  demandSizingChart: any = {};
+  demandSizingLoadChart: any = {};
+  demandSizingPanels: any[] = [];
+  sizingFeasibleOnly = false;
+  sizingScale = 'relative';
   zoneStrategies = ['small', 'large', 'hp', 'tes'];
   showOtherCrossings = true;
   zoneFocusM: number = null;
@@ -79,7 +85,7 @@ export class BreakEvenComponent implements OnInit, OnDestroy {
     const scale = this.route.snapshot.queryParamMap.get('plot_scale');
     if (scale === 'total' || scale === 'relative') this.plotScale = scale;
     this.api.get<any>('break-even/').pipe(takeUntil(this.destroyed$)).subscribe({
-      next: schema => { this.groups = schema.groups; if (!Object.keys(this.options).length) this.options = { ...schema.defaults }; },
+      next: schema => { this.groups = schema.groups; this.optionDefaults = { ...schema.defaults }; this.options = { ...schema.defaults, ...this.options }; },
       error: e => this.showError(e),
     });
     this.heating.getOptions('projects/').pipe(takeUntil(this.destroyed$)).subscribe({ next: p => this.projects = p, error: e => this.showError(e) });
@@ -133,20 +139,20 @@ export class BreakEvenComponent implements OnInit, OnDestroy {
   private presentationImage(kind: string, renderer = 'canvas'): string {
     const library = (window as any).echarts;
     if (!library || !library.init) throw new Error('The chart library is still loading. Try again shortly.');
-    const source = kind === 'zones' ? this.strategyZoneChart : this.criticalChart;
+    const source = kind === 'sizing' ? this.demandSizingChart : kind === 'zones' ? this.strategyZoneChart : this.criticalChart;
     if (!source || !source.series) throw new Error('Load a study before exporting a chart.');
     const host = document.createElement('div');
     host.style.cssText = 'position:fixed;left:-10000px;top:0;width:1920px;height:1080px;pointer-events:none';
     document.body.appendChild(host);
     const chart = library.init(host, null, { width: 1920, height: 1080, renderer });
-    const title = kind === 'zones' ? 'Where the preferred strategy changes' : this.activeCritical.title;
-    const relative = this.plotScale === 'relative' && (kind === 'zones' || !this.activeCritical.diagnostic);
+    const title = kind === 'sizing' ? 'Average-sized trunk with peak assistance versus peak-sized trunk' : kind === 'zones' ? 'Where the preferred strategy changes' : this.activeCritical.title;
+    const relative = kind === 'sizing' ? this.sizingScale === 'relative' : this.plotScale === 'relative' && (kind === 'zones' || !this.activeCritical.diagnostic);
     const subtitle = relative ? 'Lifecycle cost difference · a clearer view of the break-even points' : 'Total lifecycle cost · exact model intersections';
-    const context = `${this.result.profile.year || ''} heating profile  |  ${this.result.inputs.options.years}-year lifecycle  |  ${kind === 'zones' ? this.zoneBasis === 'economic' ? 'Economic comparison; hydraulic limits not enforced' : 'Operating limits enforced' : this.activeCritical.symbol}`;
+    const context = `${this.result.profile.year || ''} heating profile  |  ${this.result.inputs.options.years}-year lifecycle  |  ${kind === 'sizing' ? 'Load-derived diameters; independent peak-only HP; baseline trunk temperatures' : kind === 'zones' ? this.zoneBasis === 'economic' ? 'Economic comparison; hydraulic limits not enforced' : 'Operating limits enforced' : this.activeCritical.symbol}`;
     const series = source.series.map(s => ({ ...s,
       animation: false,
       lineStyle: s.lineStyle ? { ...s.lineStyle, width: s.lineStyle.width >= 4 ? 5 : 3 } : undefined,
-      label: s.label ? { ...s.label, fontSize: 18, fontFamily: 'Arial', color: s.label.color || '#334155', opacity: 1 } : undefined,
+      label: s.label ? { ...s.label, fontSize: 18, lineHeight: 24, fontFamily: 'Arial', color: s.label.color || '#334155', opacity: 1 } : undefined,
       markPoint: s.markPoint ? { ...s.markPoint, symbolSize: 20 } : undefined,
       markLine: s.markLine ? { ...s.markLine, label: { ...s.markLine.label, fontSize: 18 },
         data: (s.markLine.data || []).map(d => ({ ...d, label: { ...(d.label || {}), fontSize: 18 } })) } : undefined,
@@ -178,7 +184,7 @@ export class BreakEvenComponent implements OnInit, OnDestroy {
     this.imageExportMessage = ''; this.exportingImage = true;
     try {
       const url = this.presentationImage(kind, action === 'svg' ? 'svg' : 'canvas');
-      const filename = `break-even-${kind}-${this.plotScale}-presentation.${action === 'svg' ? 'svg' : 'png'}`;
+      const filename = `break-even-${kind}-${kind === 'sizing' ? this.sizingScale : this.plotScale}-presentation.${action === 'svg' ? 'svg' : 'png'}`;
       if (action === 'copy') {
         try {
           const blob = await (await fetch(url)).blob();
@@ -230,16 +236,17 @@ export class BreakEvenComponent implements OnInit, OnDestroy {
       return { key, value: last ? displayCost(last.npc, last.length_m) : 0 };
     }).sort((a, b) => b.value - a.value);
     const labelOffsets: { [key: string]: number } = {};
-    let previousLabelY = -22;
+    let previousLabelY = -40;
     endpoints.forEach(point => {
       const actualY = (maxCost - point.value) / (maxCost - minCost) * 400;
-      const labelY = Math.max(actualY, previousLabelY + 22);
+      const labelY = Math.max(actualY, previousLabelY + 40);
       labelOffsets[point.key] = labelY - actualY;
       previousLabelY = labelY;
     });
+    const shadeColor = color => 'rgba(' + color.slice(1).match(/../g).map(v => parseInt(v, 16)).join(',') + ',0.07)';
     const shaded = map.zones.map((zone, i) => [{ xAxis: zone.start_m, name: `Zone ${i + 1}`,
-      itemStyle: { color: zone.winner ? this.colors[zone.winner] : '#64748b', opacity: .07 },
-      label: { show: (zone.end_m - zone.start_m) / (high - low) > .06, position: 'insideBottom', color: '#334155', fontWeight: 'bold' } }, { xAxis: zone.end_m }]);
+      itemStyle: { color: shadeColor(zone.winner ? this.colors[zone.winner] : '#64748b') },
+      label: { show: (zone.end_m - zone.start_m) / (high - low) > .06, position: 'insideBottom', color: '#334155', opacity: 1, fontWeight: 'bold', fontSize: 13, padding: 8 } }, { xAxis: zone.end_m }]);
     const lines = map.transitions.map(t => ({ xAxis: t.length_m, name: t.label,
       lineStyle: { color: t.kind === 'cost_crossing' ? '#475569' : '#d97706', type: 'dashed', width: 2 },
       label: { formatter: `${t.label} = ${this.formatLength(t.length_m)}`, position: 'insideEndTop', backgroundColor: '#fff', color: '#334155', padding: 4 } }));
@@ -257,7 +264,7 @@ export class BreakEvenComponent implements OnInit, OnDestroy {
       const last = analysis.curves[key].filter(p => p.length_m >= low && p.length_m <= high).slice(-1)[0];
       if (last) series.push({ type: 'scatter', name: this.name(key), symbol: symbols[key], symbolSize: 9,
         itemStyle: { color: this.colors[key] }, z: 12, data: [[last.length_m, displayCost(last.npc, last.length_m)]],
-        label: { show: true, position: 'right', offset: [6, labelOffsets[key]], formatter: shortNames[key], color: this.colors[key], fontWeight: 'bold', fontSize: 13 },
+        label: { show: true, position: 'right', offset: [6, labelOffsets[key]], formatter: key === 'small' ? 'Small pipe\n+ pumping' : shortNames[key], color: this.colors[key], fontWeight: 'bold', fontSize: 13, lineHeight: 18 },
         tooltip: { show: false } });
     });
     // Separate segments preserve jumps when a winner becomes infeasible.
@@ -289,7 +296,7 @@ export class BreakEvenComponent implements OnInit, OnDestroy {
         tooltip: { formatter: `${shortNames[boundary.key]}: ${this.formatLength(length)}\n${boundary.reasons.join(' ')}` } });
     });
     this.strategyZoneChart = { ...this.baseChart(), legend: { type: 'scroll', top: 25, data: keys.map(k => this.name(k)) },
-      grid: { left: 105, right: 150, top: 105, bottom: 90 },
+      grid: { left: 125, right: 220, top: 105, bottom: 100 },
       tooltip: { trigger: 'axis', renderMode: 'richText', formatter: params => {
         const items = params.filter(p => Array.isArray(p.value) && p.value[1] != null && p.seriesType === 'line');
         const unique = items.filter((p, i) => items.findIndex(other => other.seriesName === p.seriesName) === i);
@@ -297,7 +304,7 @@ export class BreakEvenComponent implements OnInit, OnDestroy {
       } },
       dataZoom: [{ type: 'inside', filterMode: 'none' }, { type: 'slider', filterMode: 'none', bottom: 8 }],
       xAxis: { type: 'value', name: 'Trunk route length L (m)', min: low, max: high, nameLocation: 'middle', nameGap: 35 },
-      yAxis: { type: 'value', name: this.plotScale === 'relative' ? 'Extra cost vs upsized pipe (thousand CAD)' : 'Total lifecycle cost (million CAD)', min: minCost, max: maxCost,
+      yAxis: { type: 'value', name: this.plotScale === 'relative' ? 'Extra cost vs upsized pipe (thousand CAD)' : 'Total lifecycle cost (million CAD)', nameLocation: 'middle', nameRotate: 90, nameGap: 85, min: minCost, max: maxCost,
         axisLabel: { formatter: v => (v / costUnit).toFixed(1) } }, series };
     if (this.plotScale === 'relative') series[0].markLine.data.unshift({ yAxis: 0, lineStyle: { color: '#2563eb', type: 'solid', width: 1 }, label: { formatter: 'Upsized pipe reference', position: 'insideStartTop' } });
   }
@@ -413,7 +420,7 @@ export class BreakEvenComponent implements OnInit, OnDestroy {
         this.progress = state.message;
         if (state.status === 'complete') {
           if (this.projectId !== state.result.project_id) this.context.setProject(state.result.project_id);
-          this.result = state.result; this.options = { diameter_band_width_mm: 0, ...this.result.inputs.options };
+          this.result = state.result; this.options = { ...this.optionDefaults, diameter_band_width_mm: 0, ...this.result.inputs.options };
           this.residualCredit = this.result.inputs.residual_credit;
           this.mode = this.result.profile.mode;
           this.networkId = this.result.profile.network_id || null;
@@ -438,6 +445,7 @@ export class BreakEvenComponent implements OnInit, OnDestroy {
 
   render(): void {
     const r = this.result;
+    this.renderDemandSizing();
     this.renderCritical();
     this.renderStrategyZones();
     const keys = Object.keys(this.labels);
@@ -484,6 +492,57 @@ export class BreakEvenComponent implements OnInit, OnDestroy {
   }
 
   exportJson(): void { this.download('break-even-study.json', JSON.stringify(this.result, null, 2), 'application/json'); }
+  renderDemandSizing(): void {
+    const v = this.result && this.result.demand_sizing;
+    if (!v) return;
+    const colors = { peak: '#2563eb', average: '#dc2626', hp: '#7c3aed', tes: '#059669' };
+    const relative = this.sizingScale === 'relative';
+    const unit = relative ? 1000 : 1e6;
+    const short = { peak: 'Peak pipe + boiler', average: 'Average boiler only', hp: 'Average + peak HP', tes: 'Average + TES' };
+    const value = p => relative ? p.npc_vs_peak : p.npc;
+    const visible = Object.keys(v.labels).reduce((all,key) => all.concat(v.curves[key].filter(p => p.npc != null && (!this.sizingFeasibleOnly || p.feasible)).map(value)), [] as number[]);
+    const low = Math.min(0,...visible), high = Math.max(0,...visible), pad = Math.max(1,high-low)*.15;
+    const series: any[] = [];
+    Object.keys(v.labels).forEach(key => {
+      [true,false].forEach(feasible => {
+        if (!feasible && this.sizingFeasibleOnly) return;
+        series.push({ type: 'line', name: v.labels[key], showSymbol: false, connectNulls: false,
+          itemStyle: { color: colors[key] }, lineStyle: { width: feasible ? 3 : 2, color: colors[key], type: feasible ? 'solid' : 'dashed', opacity: feasible ? 1 : .7 },
+          data: v.curves[key].map(p => [p.length_m,p.npc == null || p.feasible !== feasible ? null : value(p)]) });
+      });
+      const last = v.curves[key].filter(p => p.npc != null && (!this.sizingFeasibleOnly || p.feasible)).slice(-1)[0];
+      if (last) series.push({ type:'scatter', name:v.labels[key], symbolSize:7, data:[[last.length_m,value(last)]],
+        itemStyle:{color:colors[key]}, label:{show:true,position:'right',formatter:short[key]+(last.feasible?'':' (infeasible)'),color:colors[key],fontSize:12}, tooltip:{show:false} });
+    });
+    this.demandSizingChart = { ...this.baseChart(),
+      legend: { type: 'scroll', top: 20, data:Object.keys(v.labels).map(key=>v.labels[key]) }, grid: { left: 110, right: 265, top: 95, bottom: 85 },
+      xAxis: { type: 'value', name: 'Trunk length (m); diameter reselected at each length', nameLocation: 'middle', nameGap: 40 },
+      yAxis: { type: 'value', scale: true, min:low-pad,max:high+pad,nameLocation:'middle',nameRotate:90,nameGap:78,name: relative ? 'Extra cost vs peak pipe + boiler (thousand CAD)' : 'Lifecycle cost (million CAD)',
+        axisLabel: { formatter: value => (value / unit).toFixed(1) } },
+      dataZoom: [{ type: 'inside', filterMode: 'none' }, { type: 'slider', bottom: 5, filterMode: 'none' }],
+      series };
+    this.demandSizingPanels = ['average','hp','tes'].map(key => {
+      const points=v.curves[key].filter(p=>p.npc!=null && (!this.sizingFeasibleOnly || p.feasible));
+      const ys=points.map(p=>p.npc_vs_peak/1000), min=Math.min(0,...ys), max=Math.max(0,...ys), padding=Math.max(1,max-min)*.18;
+      return { key, title:v.labels[key], chart:{...this.baseChart(),legend:{show:false},grid:{left:85,right:35,top:45,bottom:65},
+        xAxis:{type:'value',name:'Route length (m)',nameLocation:'middle',nameGap:32},
+        yAxis:{type:'value',name:'Difference (thousand CAD)',min:min-padding,max:max+padding},
+        series:[true,false].filter(ok=>ok || !this.sizingFeasibleOnly).map(ok=>({type:'line',showSymbol:false,connectNulls:false,
+          lineStyle:{color:colors[key],width:3,type:ok?'solid':'dashed'},itemStyle:{color:colors[key]},
+          data:v.curves[key].map(p=>[p.length_m,p.npc==null || p.feasible!==ok ? null:p.npc_vs_peak/1000]),
+          markLine:ok?{silent:true,symbol:'none',data:[{yAxis:0}],label:{formatter:'Peak-sized reference'}}:undefined})) } };
+    });
+    if (!v.hourly) return;
+    const h = v.hourly;
+    this.demandSizingLoadChart = { ...this.baseChart(), legend: { type: 'scroll', top: 20 },
+      xAxis: { type: 'value', name: 'Hour of year' }, yAxis: { type: 'value', name: 'Delivered heating (kW)' },
+      dataZoom: [{ type: 'inside' }, { type: 'slider', bottom: 5 }],
+      series: [
+        { name: 'Direct trunk delivery', type: 'line', stack: 'supply', showSymbol: false, areaStyle: {}, itemStyle: { color: '#2563eb' }, data: h.direct_hp_case_kw.map((y,i) => [i,y]) },
+        { name: 'Independent peak HP output', type: 'line', stack: 'supply', showSymbol: false, areaStyle: {}, itemStyle: { color: '#7c3aed' }, data: h.hp_output_kw.map((y,i) => [i,y]) },
+        { name: 'Heating demand', type: 'line', showSymbol: false, itemStyle: { color: '#111827' }, lineStyle: { type: 'dashed' }, data: h.load_kw.map((y,i) => [i,y]) },
+      ] };
+  }
   exportCurves(): void {
     const rows: any[][] = [['strategy', 'route_length_m', 'net_present_cost_cad', 'feasible']];
     Object.keys(this.result.curves).forEach(k => this.result.curves[k].forEach(p => rows.push([k, p.length_m, p.npc, p.feasible])));
